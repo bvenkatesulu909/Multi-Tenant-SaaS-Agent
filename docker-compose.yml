@@ -1,0 +1,104 @@
+version: '3.8'
+
+services:
+  # API Service
+  saas-agent-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: saas-agent-api
+    ports:
+      - "8000:8000"
+    environment:
+      - SUPABASE_URL=${SUPABASE_URL}
+      - SUPABASE_KEY=${SUPABASE_KEY}
+      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY}
+      - STRIPE_API_KEY=${STRIPE_API_KEY}
+      - STRIPE_WEBHOOK_SECRET=${STRIPE_WEBHOOK_SECRET}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - JWT_SECRET=${JWT_SECRET}
+      - REDIS_URL=redis://redis:6379/0
+      - DATABASE_URL=postgresql://postgres:postgres@postgres:5432/saas_agent
+      - ENVIRONMENT=development
+      - DEBUG=true
+    depends_on:
+      - redis
+      - postgres
+    networks:
+      - saas-network
+    volumes:
+      - ./src:/app/src
+    command: uvicorn src.saas_agent.main:app --host 0.0.0.0 --port 8000 --reload
+
+  # Redis Cache
+  redis:
+    image: redis:7-alpine
+    container_name: saas-agent-redis
+    ports:
+      - "6379:6379"
+    networks:
+      - saas-network
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # PostgreSQL Database (for migrations and schema)
+  postgres:
+    image: postgres:16-alpine
+    container_name: saas-agent-postgres
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=saas_agent
+    ports:
+      - "5432:5432"
+    networks:
+      - saas-network
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./src/saas_agent/db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Prometheus for metrics
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: saas-agent-prometheus
+    ports:
+      - "9090:9090"
+    networks:
+      - saas-network
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+
+  # Jaeger for tracing
+  jaeger:
+    image: jaegertracing/all-in-one:latest
+    container_name: saas-agent-jaeger
+    ports:
+      - "16686:16686"
+      - "6831:6831/udp"
+    networks:
+      - saas-network
+    environment:
+      - COLLECTOR_OTLP_ENABLED=true
+
+networks:
+  saas-network:
+    driver: bridge
+
+volumes:
+  redis_data:
+  postgres_data:
+  prometheus_data:

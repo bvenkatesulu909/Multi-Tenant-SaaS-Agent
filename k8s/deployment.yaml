@@ -1,0 +1,278 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: saas-agent
+  labels:
+    name: saas-agent
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: saas-agent-config
+  namespace: saas-agent
+data:
+  environment: "production"
+  debug: "false"
+  app_name: "Multi-Tenant SaaS Agent"
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: saas-agent-secrets
+  namespace: saas-agent
+type: Opaque
+stringData:
+  supabase_url: "https://your-project.supabase.co"
+  supabase_key: "your-anon-key"
+  supabase_service_role_key: "your-service-role-key"
+  stripe_api_key: "sk_prod_..."
+  stripe_webhook_secret: "whsec_prod_..."
+  stripe_publishable_key: "pk_prod_..."
+  anthropic_api_key: "sk-ant-..."
+  jwt_secret: "your-production-jwt-secret"
+  redis_url: "redis://redis:6379/0"
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: saas-agent-api
+  namespace: saas-agent
+  labels:
+    app: saas-agent-api
+spec:
+  replicas: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: saas-agent-api
+  template:
+    metadata:
+      labels:
+        app: saas-agent-api
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: saas-agent
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+      containers:
+      - name: api
+        image: saas-agent:latest
+        imagePullPolicy: Always
+        ports:
+        - name: http
+          containerPort: 8000
+          protocol: TCP
+        - name: metrics
+          containerPort: 8001
+          protocol: TCP
+        env:
+        - name: ENVIRONMENT
+          valueFrom:
+            configMapKeyRef:
+              name: saas-agent-config
+              key: environment
+        - name: DEBUG
+          valueFrom:
+            configMapKeyRef:
+              name: saas-agent-config
+              key: debug
+        - name: SUPABASE_URL
+          valueFrom:
+            secretKeyRef:
+              name: saas-agent-secrets
+              key: supabase_url
+        - name: SUPABASE_KEY
+          valueFrom:
+            secretKeyRef:
+              name: saas-agent-secrets
+              key: supabase_key
+        - name: SUPABASE_SERVICE_ROLE_KEY
+          valueFrom:
+            secretKeyRef:
+              name: saas-agent-secrets
+              key: supabase_service_role_key
+        - name: STRIPE_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: saas-agent-secrets
+              key: stripe_api_key
+        - name: STRIPE_WEBHOOK_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: saas-agent-secrets
+              key: stripe_webhook_secret
+        - name: STRIPE_PUBLISHABLE_KEY
+          valueFrom:
+            secretKeyRef:
+              name: saas-agent-secrets
+              key: stripe_publishable_key
+        - name: ANTHROPIC_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: saas-agent-secrets
+              key: anthropic_api_key
+        - name: JWT_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: saas-agent-secrets
+              key: jwt_secret
+        - name: REDIS_URL
+          valueFrom:
+            secretKeyRef:
+              name: saas-agent-secrets
+              key: redis_url
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "250m"
+          limits:
+            memory: "512Mi"
+            cpu: "500m"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: http
+          initialDelaySeconds: 10
+          periodSeconds: 30
+          timeoutSeconds: 5
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: saas-agent-api
+  namespace: saas-agent
+  labels:
+    app: saas-agent-api
+spec:
+  type: ClusterIP
+  ports:
+  - name: http
+    port: 80
+    targetPort: 8000
+    protocol: TCP
+  - name: metrics
+    port: 8001
+    targetPort: 8001
+    protocol: TCP
+  selector:
+    app: saas-agent-api
+
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: saas-agent-api-hpa
+  namespace: saas-agent
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: saas-agent-api
+  minReplicas: 3
+  maxReplicas: 30
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 70
+  - type: Resource
+    resource:
+      name: memory
+      target:
+        type: Utilization
+        averageUtilization: 80
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+      - type: Percent
+        value: 50
+        periodSeconds: 60
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      policies:
+      - type: Percent
+        value: 100
+        periodSeconds: 30
+      - type: Pods
+        value: 2
+        periodSeconds: 30
+      selectPolicy: Max
+
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: saas-agent-api-pdb
+  namespace: saas-agent
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: saas-agent-api
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ServiceAccount
+metadata:
+  name: saas-agent
+  namespace: saas-agent
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: saas-agent
+  namespace: saas-agent
+rules:
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["get"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: saas-agent
+  namespace: saas-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: saas-agent
+subjects:
+- kind: ServiceAccount
+  name: saas-agent
+  namespace: saas-agent
